@@ -1,0 +1,309 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: DBL Complete Data Lake Template (S3 + Glue + Iceberg + Athena)
+
+Parameters:
+  DataLakeBucketName:
+    Type: String
+    Description: "Globally unique S3 bucket name for the data lake (RAW/BRONZE/SILVER/GOLD)"
+
+  AthenaWorkGroupName:
+    Type: String
+    Default: DataLakeAthenaWG
+    Description: "Athena workgroup name for querying Iceberg tables"
+
+Resources:
+
+  # -------------------------------------------------------------------
+  # 1. S3 DATA LAKE BUCKET (RAW / BRONZE / SILVER / GOLD)
+  # -------------------------------------------------------------------
+  DataLakeBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref DataLakeBucketName
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: CleanupTempMultipart
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - Key: purpose
+          Value: datalake
+        - Key: layer
+          Value: dbl-basketball
+
+  # Optional: Bucket policy agar tidak bisa public (safety tambahan)
+  DataLakeBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DataLakeBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyPublicRead
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - s3:GetObject
+            Resource: !Sub "${DataLakeBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # -------------------------------------------------------------------
+  # 2. GLUE IAM ROLE UNTUK SPARK + ICEBERG
+  # -------------------------------------------------------------------
+  GlueIAMRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: GlueETLRoleDataLake
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - glue.amazonaws.com
+            Action:
+              - sts:AssumeRole
+
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+        - arn:aws:iam::aws:policy/AWSGlueConsoleFullAccess
+
+      Policies:
+        - PolicyName: GlueIcebergAndS3Policy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Akses penuh ke Glue Catalog (perlu untuk Iceberg)
+              - Effect: Allow
+                Action:
+                  - glue:CreateDatabase
+                  - glue:DeleteDatabase
+                  - glue:GetDatabase
+                  - glue:GetDatabases
+                  - glue:CreateTable
+                  - glue:DeleteTable
+                  - glue:UpdateTable
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:CreatePartition
+                  - glue:BatchCreatePartition
+                  - glue:GetPartition
+                  - glue:GetPartitions
+                Resource: "*"
+
+              # Logging Glue Job ke CloudWatch
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: arn:aws:logs:*:*:*
+
+              # EC2 VPC permissions ketika Glue jalan di dalam VPC
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeVpcs
+                  - ec2:CreateNetworkInterface
+                  - ec2:DeleteNetworkInterface
+                  - ec2:DescribeNetworkInterfaces
+                Resource: "*"
+
+              # Akses Glue ETL ke S3 Data Lake
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt DataLakeBucket.Arn
+                  - !Sub "${DataLakeBucket.Arn}/*"
+
+  # -------------------------------------------------------------------
+  # 3. GLUE DATABASES (RAW → BRONZE → SILVER → GOLD)
+  #    (untuk Glue Data Catalog / Iceberg)
+  # -------------------------------------------------------------------
+  GlueDatabaseRaw:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: raw
+        Description: "Raw layer for DBL basketball data"
+        LocationUri: !Sub "s3://${DataLakeBucketName}/raw/"
+
+  GlueDatabaseBronze:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: bronze
+        Description: "Bronze layer - lightly processed data"
+        LocationUri: !Sub "s3://${DataLakeBucketName}/bronze/"
+
+  GlueDatabaseSilver:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: silver
+        Description: "Silver layer - cleaned & modeled data"
+        LocationUri: !Sub "s3://${DataLakeBucketName}/silver/"
+
+  GlueDatabaseGold:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: gold
+        Description: "Gold layer - analytics-ready tables"
+        LocationUri: !Sub "s3://${DataLakeBucketName}/gold/"
+
+  # -------------------------------------------------------------------
+  # 4. (OPSIONAL) GLUE JOB SKELETON UNTUK ETL (RAW → BRONZE)
+  #    Tinggal sesuaikan ScriptLocation & args untuk DBL
+  # -------------------------------------------------------------------
+  GlueJobRawToBronze:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: dbl-raw-to-bronze
+      Role: !GetAtt GlueIAMRole.Arn
+      GlueVersion: "4.0"     # sesuaikan versi di region-mu jika perlu
+      NumberOfWorkers: 2
+      WorkerType: G.1X
+      Description: "ETL job to transform RAW DBL JSON into BRONZE format (Iceberg/S3)"
+      Command:
+        Name: glueetl
+        ScriptLocation: !Sub "s3://${DataLakeBucketName}/scripts/dbl_raw_to_bronze.py"  # TODO: upload script ke sini
+        PythonVersion: "3"
+      DefaultArguments:
+        "--job-language": "python"
+        "--enable-metrics": "true"
+        "--enable-glue-datacatalog": "true"
+        "--enable-continuous-cloudwatch-log": "true"
+        "--enable-spark-ui": "true"
+        "--spark-event-logs-path": !Sub "s3://${DataLakeBucketName}/spark-logs/"
+        "--TempDir": !Sub "s3://${DataLakeBucketName}/temp/"
+        "--source_bucket": !Ref DataLakeBucketName
+        "--raw_prefix": "raw/"
+        "--bronze_prefix": "bronze/"
+
+  GlueJobBronzeToSilver:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: dbl-bronze-to-silver
+      Role: !GetAtt GlueIAMRole.Arn
+      GlueVersion: "4.0"     # sesuaikan versi di region-mu jika perlu
+      NumberOfWorkers: 2
+      WorkerType: G.1X
+      Description: "ETL job to transform Bronze  DBL JSON into Silver format"
+      Command:
+        Name: glueetl
+        ScriptLocation: !Sub "s3://${DataLakeBucketName}/scripts/dbl_bronze_to_silver.py"
+        PythonVersion: "3"
+      DefaultArguments:
+        "--job-language": "python"
+        "--enable-metrics": "true"
+        "--enable-glue-datacatalog": "true"
+        "--enable-continuous-cloudwatch-log": "true"
+        "--enable-spark-ui": "true"
+        "--spark-event-logs-path": !Sub "s3://${DataLakeBucketName}/spark-logs/"
+        "--TempDir": !Sub "s3://${DataLakeBucketName}/temp/"
+        "--source_bucket": !Ref DataLakeBucketName
+        "--raw_prefix": "raw/"
+        "--bronze_prefix": "bronze/"
+        "--silver_dir": "s3://${DataLakeBucketName}/silver/"
+        "--year": "all"          # parameter opsional untuk filtering
+
+  GlueJobSilverToGold:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: dbl-silver-to-gold
+      Role: !GetAtt GlueIAMRole.Arn
+      GlueVersion: "4.0"     # sesuaikan versi di region-mu jika perlu
+      NumberOfWorkers: 2
+      WorkerType: G.1X
+      Description: "ETL job to transform Silver DBL JSON into Gold format"
+      Command:
+        Name: glueetl
+        ScriptLocation: !Sub "s3://${DataLakeBucketName}/scripts/dbl_silver_to_gold.py"
+        PythonVersion: "3"
+      DefaultArguments:
+        "--job-language": "python"
+        "--enable-metrics": "true"
+        "--enable-glue-datacatalog": "true"
+        "--enable-continuous-cloudwatch-log": "true"
+        "--enable-spark-ui": "true"
+        "--spark-event-logs-path": !Sub "s3://${DataLakeBucketName}/spark-logs/"
+        "--TempDir": !Sub "s3://${DataLakeBucketName}/temp/"
+        "--source_bucket": !Ref DataLakeBucketName
+        "--raw_prefix": "raw/"
+        "--bronze_prefix": "bronze/"
+        "--gold_dir": "s3://${DataLakeBucketName}/gold/"
+        "--silver_dir": "s3://${DataLakeBucketName}/silver/"
+        "--year": "all"          # parameter opsional untuk filtering
+
+  # -------------------------------------------------------------------
+  # 5. ATHENA WORKGROUP
+  # -------------------------------------------------------------------
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Ref AthenaWorkGroupName
+      Description: "Workgroup for querying Iceberg tables on the DBL data lake"
+      State: ENABLED
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: false
+        PublishCloudWatchMetricsEnabled: false
+        ResultConfiguration:
+          OutputLocation: !Sub "s3://${DataLakeBucketName}/athena-results/"
+
+Outputs:
+  DataLakeBucketNameOut:
+    Description: Data Lake S3 Bucket Name
+    Value: !Ref DataLakeBucketName
+    Export:
+      Name: !Sub "${AWS::StackName}-DataLakeBucketName"
+
+  DataLakeBucketArnOut:
+    Description: Data Lake S3 Bucket ARN
+    Value: !GetAtt DataLakeBucket.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-DataLakeBucketArn"
+
+  GlueRoleArnOut:
+    Description: IAM Role ARN for Glue Jobs
+    Value: !GetAtt GlueIAMRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-GlueRoleArn"
+
+  GlueDatabasesOut:
+    Description: Glue databases for RAW, BRONZE, SILVER, GOLD
+    Value: !Join
+      - ","
+      - - !Ref GlueDatabaseRaw
+        - !Ref GlueDatabaseBronze
+        - !Ref GlueDatabaseSilver
+        - !Ref GlueDatabaseGold
+
+  AthenaWorkGroupOut:
+    Description: Athena Workgroup for Queries
+    Value: !Ref AthenaWorkGroup
+    Export:
+      Name: !Sub "${AWS::StackName}-AthenaWorkGroup"
