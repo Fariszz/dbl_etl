@@ -2,6 +2,13 @@
 
 A comprehensive data engineering solution for the **DBL** basketball statistics data lake. This project implements a modern medallion architecture (Raw → Bronze → Silver → Gold) using AWS services (S3, Glue, Iceberg, Athena).
 
+## 📖 Related Article
+
+This project is documented in detail in the following Medium article:
+
+👉 [How I Learned Data Engineering on AWS by Scraping Basketball Data from DBL](https://medium.com/@ziraflyo/how-i-learned-data-engineering-on-aws-by-scraping-basketball-data-from-dbl-6e944852c527)
+
+
 ## 🏗️ Architecture Overview
 
 This project follows the **Medallion/Delta Lake pattern** with four distinct data layers:
